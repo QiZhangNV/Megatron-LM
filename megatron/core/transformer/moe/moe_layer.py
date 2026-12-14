@@ -28,6 +28,7 @@ from megatron.core.transformer.moe.megakernel import (
     megakernel_shared_expert_init_context,
     prepare_megakernel_shared_expert_config,
 )
+from megatron.core.transformer.moe.megakernel import shared_expert_overlap as se_overlap
 from megatron.core.transformer.moe.moe_logging import get_moe_overload_factor_tracker
 from megatron.core.transformer.moe.moe_utils import (
     MoECudaGraphPartialCaptureSignal,
@@ -906,15 +907,60 @@ class MoELayer(BaseMoELayer):
 
             def megakernel_forward(hidden_states, padding_mask):
                 shared_output = None
-                if not self.megakernel_fuses_shared_expert:
+                # Run the shared expert on a side stream beside TE MoE communication when enabled
+                # (see megakernel/shared_expert_overlap.py, TE_MOE_SE_OVERLAP / TE_MOE_SE_BWD).
+                se_mode = (
+                    se_overlap.FWD_MODE
+                    if self.use_shared_expert and not self.megakernel_fuses_shared_expert
+                    else "serial"
+                )
+                if se_mode == "combine" and (
+                    self.config.moe_megakernel_backend != "te" or not self.config.fp8
+                ):
+                    raise RuntimeError(
+                        "TE_MOE_SE_OVERLAP=combine requires moe_megakernel_backend='te' with MXFP8 "
+                        f"(got backend={self.config.moe_megakernel_backend!r}, fp8={self.config.fp8!r})"
+                    )
+                main_stream = torch.cuda.current_stream()
+                side = se_overlap.side_stream() if se_mode == "combine" else None
+                se_events = se_overlap.StageEvents() if side is not None else None
+
+                if not self.megakernel_fuses_shared_expert and side is None:
                     shared_output = self.shared_experts_compute(hidden_states)
                 probs, routing_map = self.route(
                     hidden_states, padding_mask, input_ids, packed_seq_params=packed_seq_params
                 )
                 if self.megakernel_fuses_shared_expert:
                     return apply_module(self.megakernel_experts)(hidden_states, probs, routing_map)
-                hidden_states, probs = self.preprocess(hidden_states, probs, routing_map)
-                output = apply_module(self.megakernel_experts)(hidden_states, probs, routing_map)
+                moe_input, probs = self.preprocess(hidden_states, probs, routing_map)
+                previous_hook = (
+                    se_overlap.set_te_stage_hook(se_events.hook) if side is not None else None
+                )
+                try:
+                    if self.config.moe_megakernel_backend == "te":
+                        output = apply_module(self.megakernel_experts)(
+                            moe_input, probs, routing_map, padding_mask
+                        )
+                    else:
+                        output = apply_module(self.megakernel_experts)(
+                            moe_input, probs, routing_map
+                        )
+                finally:
+                    if side is not None:
+                        se_overlap.set_te_stage_hook(previous_hook)
+                if side is not None:
+                    if se_events.fwd is None:
+                        raise RuntimeError(
+                            "TE_MOE_SE_OVERLAP=combine did not receive fwd_dispatch_done from TE "
+                            "FusedMoE (did FusedMoE fall back to unfused ops?)"
+                        )
+                    side.wait_event(se_events.fwd)
+                    hidden_states.record_stream(side)
+                    with torch.cuda.stream(side):
+                        shared_output = self.shared_experts_compute(hidden_states)
+                        shared_output = se_overlap.gate_backward(shared_output, se_events, output)
+                    main_stream.wait_stream(side)
+                    shared_output.record_stream(main_stream)
                 return self.postprocess(output, shared_output)
 
             if self.moe_layer_recompute and self.training:

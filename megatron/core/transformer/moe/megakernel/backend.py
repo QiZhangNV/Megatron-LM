@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import Optional
 
 import torch
 from torch import nn
@@ -14,6 +15,14 @@ class MegakernelBackend(nn.Module, ABC):
 
     @abstractmethod
     def forward(
-        self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        probs: torch.Tensor,
+        routing_map: torch.Tensor,
+        padding_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Execute the MoE workload using MCore's authoritative routing result."""
+        """Execute the MoE workload using MCore's authoritative routing result.
+
+        ``padding_mask`` (TE backend): batch-first
+        ``[bsz, seq_length]``, True = padding tokens that get no routes.
+        """

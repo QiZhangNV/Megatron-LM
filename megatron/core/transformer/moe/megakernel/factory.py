@@ -28,6 +28,9 @@ def megakernel_fuses_shared_expert(config: TransformerConfig) -> bool:
     """Resolve shared execution from structural compatibility, independently of activation."""
     if config.moe_megakernel_backend is None:
         return False
+    # The TE EP overlap backend runs the shared expert separately (optionally on a side stream).
+    if config.moe_megakernel_backend == "te":
+        return False
     if config.moe_megakernel_backend != "mok":
         raise ValueError(f"Unsupported MoE megakernel backend: {config.moe_megakernel_backend!r}")
     mode, _ = split_megakernel_backend_config(config)
@@ -61,6 +64,16 @@ def build_megakernel_backend(
     do not acquire optional megakernel dependencies.
     """
     backend = config.moe_megakernel_backend
+    if backend == "te":
+        from megatron.core.transformer.moe.megakernel.te_fused_moe_op.backend import TEFusedMoEOp
+
+        return TEFusedMoEOp(
+            config=config,
+            ep_group=ep_group,
+            routed_experts=routed_experts,
+            shared_experts=shared_experts,
+            num_local_experts=num_local_experts,
+        )
     if backend == "mok":
         from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
 
