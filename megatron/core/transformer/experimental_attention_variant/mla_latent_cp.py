@@ -73,7 +73,7 @@ else:
 
 # FlashAttention-4 has no public split forward/backward API; the module drives the two entry
 # points its own autograd function uses, pinned to the version they were validated against.
-_FA4_VERSION = "4.0.0b11"
+_FA4_VERSIONS = ("4.0.0b11", "4.0.0b24")
 _FA4 = None
 
 
@@ -304,10 +304,10 @@ def _fa4():
                 "mla_latent_cp_bwd_backend) with mla_latent_cp needs the flash_attn_4 (CuTe) "
                 "package."
             ) from e
-        if fa4_version != _FA4_VERSION:
+        if fa4_version not in _FA4_VERSIONS:
             raise RuntimeError(
                 "mla_latent_cp drives FlashAttention-4 through its split forward/backward entry "
-                f"points, validated for flash_attn_4=={_FA4_VERSION}; found {fa4_version}."
+                f"points, validated for flash_attn_4 in {_FA4_VERSIONS}; found {fa4_version}."
             )
         _FA4 = (_flash_attn_fwd, _flash_attn_bwd)
     return _FA4

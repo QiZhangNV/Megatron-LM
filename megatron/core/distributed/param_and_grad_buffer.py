@@ -648,11 +648,17 @@ class _ParamAndGradBucketGroup:
                     local_slot_view.copy_(flat_local_params)
                 bucket.layerwise_gather_list = gather_list
 
-                work = torch.distributed.all_gather(
-                    gather_list, local_slot_view, group=group, async_op=async_op
-                )
-                if async_op and work is not None:
-                    layerwise_work_handles.append(work)
+                for owner, size in enumerate(bucket.layerwise_param_flat_sizes):
+                    if size == 0:
+                        continue
+                    work = torch.distributed.broadcast(
+                        gather_list[owner],
+                        src=torch.distributed.get_global_rank(group, owner),
+                        group=group,
+                        async_op=async_op,
+                    )
+                    if async_op and work is not None:
+                        layerwise_work_handles.append(work)
 
             if async_op:
                 self.param_gather_handle = _LayerwiseAllGatherHandle(layerwise_work_handles)

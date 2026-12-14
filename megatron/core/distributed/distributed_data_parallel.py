@@ -633,8 +633,8 @@ class DistributedDataParallel(_BaseDataParallel):
                     # throwaway (None or a dummy), so skip this assert and rely on
                     # grad_added_to_main_grad below.
                     if not getattr(param, 'is_gtp_weight_remat', False):
-                        assert (
-                            param.grad is not None
+                        assert param.grad is not None or getattr(
+                            param, 'grad_added_to_main_grad', False
                         ), 'param.grad being None is not safe when overlap_grad_reduce is True'
                 if param.grad is not None and (
                     not param.grad_added_to_main_grad or getattr(param, 'zero_out_wgrad', False)
