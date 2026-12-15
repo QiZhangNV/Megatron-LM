@@ -3049,3 +3049,36 @@ def test_mhc_recompute_with_non_conflicting_offload_modules():
 
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_extra_microbatches_reuse_policy_without_sharing_storage(monkeypatch):
+    """Changing packed counts must extend both non-interleaved schedules together."""
+    manager = PipelineOffloadManager()
+    monkeypatch.setattr(PipelineOffloadManager, 'OFFLOAD_MGR', manager)
+    manager.init_model_chunk_offload_handler(0, None, None)
+    first = manager.cur_forward_chunk()
+    for name in ("core_attn", "expert_fc1"):
+        first.on_group_start_forward(name)
+    first.offload_groups[-1].offload = False
+    first.offload_groups[-1].is_offload_margin = True
+    first.is_warmup = manager._is_warmup = False
+    for nmb in (1, 3, 2, 3):
+        manager.reset()
+        for i in range(nmb):
+            manager.init_model_chunk_offload_handler(0, None, None)
+            for name in ("core_attn", "expert_fc1"):
+                chunk = manager.pop_forward_chunk(name)
+                assert chunk is manager._cached_chunks_forward[i]
+                chunk.on_group_start_forward(name)
+            assert [g.use_cpu_pool for g in chunk.offload_groups] == [True, False]
+            assert [g.offload for g in chunk.offload_groups] == [True, False]
+            assert [g.is_offload_margin for g in chunk.offload_groups] == [False, True]
+            if i:
+                for group, template in zip(chunk.offload_groups, first.offload_groups):
+                    assert group._tensors is not template._tensors
+                    assert group._offload_event is not template._offload_event
+                    assert group._reload_event is not template._reload_event
+        for i in range(nmb):
+            manager.pop_backward_chunk("expert_fc1")
+            assert manager.cur_backward_chunk() is manager._cached_chunks_forward[i]
+    assert len(manager._cached_chunks_forward) == len(manager._cached_chunks_backward) == 3

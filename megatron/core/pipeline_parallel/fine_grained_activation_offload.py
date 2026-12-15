@@ -889,10 +889,37 @@ class PipelineOffloadManager:
                 ``TransformerConfig``.
             buffer_size_gib: Fixed shared pinned capacity per rank; zero disables it.
         """
+        vp_size = 1 if vp_size is None else vp_size
         if not self._is_warmup:
+            # Packed batches can grow after warmup. Non-interleaved schedules
+            # consume both lists in the same order, one chunk per microbatch.
+            if (
+                self.do_offload
+                and self._vpp == vp_size == 1
+                and self._cached_chunks_index_forward == len(self._cached_chunks_forward)
+                and self._cached_chunks_forward
+            ):
+                template = self._cached_chunks_forward[-1]
+                chunk = ChunkOffloadHandler(
+                    min_offloaded_tensor_size,
+                    self._cpu_tensor_pool,
+                    max_inflight_offloads=max_inflight_offloads,
+                    activation_offload_fraction=activation_offload_fraction,
+                )
+                chunk.is_warmup = False
+                chunk.vpp_rank = template.vpp_rank
+                # Copy policy only. Each microbatch owns its events and saved tensors.
+                for group in template.offload_groups:
+                    new_group = OffloadTensorGroup(group._name)
+                    new_group.use_cpu_pool = group.use_cpu_pool
+                    new_group.offload = group.offload
+                    new_group.is_offload_margin = group.is_offload_margin
+                    chunk.offload_groups.append(new_group)
+                chunk._max_group_size = len(chunk.offload_groups)
+                self._cached_chunks_forward.append(chunk)
+                self._cached_chunks_backward.append(chunk)
             return
 
-        vp_size = 1 if vp_size is None else vp_size
         if self._stages is None:
             self._vpp = vp_size
             self._stages = [[] for _ in range(vp_size)]
