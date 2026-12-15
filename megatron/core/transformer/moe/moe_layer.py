@@ -19,6 +19,9 @@ from megatron.core.inference.moe.flashinfer_mxfp8 import (
 from megatron.core.inference.moe.flashinfer_nvfp4 import require_flashinfer_routed_nvfp4
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+    FineGrainedActivationOffloadingInterface as off_interface,
+)
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.module import MegatronModule
@@ -933,9 +936,28 @@ class MoELayer(BaseMoELayer):
                 if self.megakernel_fuses_shared_expert:
                     return apply_module(self.megakernel_experts)(hidden_states, probs, routing_map)
                 moe_input, probs = self.preprocess(hidden_states, probs, routing_map)
-                previous_hook = (
-                    se_overlap.set_te_stage_hook(se_events.hook) if side is not None else None
+                offload = (
+                    getattr(self.megakernel_experts, "offload_fused_moe_op", False)
+                    and torch.is_grad_enabled()
                 )
+                if offload:
+                    before_release = None
+
+                    def stage_hook(stage):
+                        nonlocal before_release
+                        if stage == "fwd_dispatch_done":
+                            before_release = off_interface.bind_moe_reader()
+                        elif stage == "bwd_done" and before_release is not None:
+                            before_release()
+                        if se_events is not None:
+                            return se_events.hook(stage)
+                        return previous_hook(stage) if previous_hook is not None else None
+
+                else:
+                    stage_hook = se_events.hook if se_events is not None else None
+
+                use_hook = stage_hook is not None
+                previous_hook = se_overlap.set_te_stage_hook(stage_hook) if use_hook else None
                 try:
                     if self.config.moe_megakernel_backend == "te":
                         output = apply_module(self.megakernel_experts)(
@@ -946,7 +968,7 @@ class MoELayer(BaseMoELayer):
                             moe_input, probs, routing_map
                         )
                 finally:
-                    if side is not None:
+                    if use_hook:
                         se_overlap.set_te_stage_hook(previous_hook)
                 if side is not None:
                     if se_events.fwd is None:

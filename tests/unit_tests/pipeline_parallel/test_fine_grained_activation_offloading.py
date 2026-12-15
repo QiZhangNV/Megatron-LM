@@ -8,6 +8,7 @@ import os
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -3106,3 +3107,54 @@ def test_direct_reload_orders_d2h_before_read(monkeypatch):
     monkeypatch.setattr(handler, "reload", reload)
     assert handler.tensor_pop(tag) is output
     assert calls == [("wait", reader), "read"]
+
+
+@pytest.mark.parametrize("case", ["matched", "other_stream", "no_bwd_done", "resident"])
+def test_fused_moe_prefetch_handoff(monkeypatch, case):
+    """Only a known consumer of a prefetched tensor can skip record_stream."""
+    manager = PipelineOffloadManager()
+    monkeypatch.setattr(PipelineOffloadManager, "OFFLOAD_MGR", manager)
+    manager.init_model_chunk_offload_handler(0, None, None)
+    chunk = manager.cur_forward_chunk()
+    group = chunk.on_group_start_forward("fused_moe_op", use_cpu_pool=True)
+    before_release = off_interface.bind_moe_reader()
+    assert group.reader is None  # Don't assume a forward hook implies a backward hook.
+    if case != "no_bwd_done":
+        before_release()
+
+    chunk.reset()
+    chunk.is_warmup = False
+    reader, other = object(), object()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: reader)
+    assert chunk.on_group_start_forward("fused_moe_op", use_cpu_pool=True) is group
+    calls = []
+    chunk.h2d_stream = Mock()
+    chunk.h2d_stream.wait_stream.side_effect = lambda s: calls.append(("wait", s))
+    before_release = off_interface.bind_moe_reader()
+    tag = (1, 0)
+    tensor = Mock(spec=torch.Tensor, is_cuda=True, shape=(1,))
+    if case == "resident":
+        group.push_tensor(tag, tensor)
+    else:
+        group.push_tensor(tag, ("host",))
+        monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+        monkeypatch.setattr(group, "record_reload_event", Mock())
+        monkeypatch.setattr(chunk, "reload", lambda state, stream=None: tensor)
+        chunk._groups_to_reload.append(group)
+        chunk.bulk_reload_group()
+
+    monkeypatch.setattr(chunk, "bulk_reload", lambda: calls.append("next"))
+    if case == "other_stream":
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda: other)
+    assert chunk.tensor_pop(tag) is tensor
+    if case != "no_bwd_done":
+        before_release()
+    calls.append("release")
+    chunk.on_group_start_backward(group)
+    if case == "matched":
+        tensor.record_stream.assert_not_called()
+        assert calls == [("wait", reader), "release", "next"]
+    else:
+        consumer = other if case == "other_stream" else reader
+        tensor.record_stream.assert_called_once_with(consumer)
+        assert calls == ["release", ("wait", consumer), "next"]
