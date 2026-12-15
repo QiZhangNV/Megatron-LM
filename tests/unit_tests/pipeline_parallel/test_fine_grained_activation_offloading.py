@@ -3082,3 +3082,27 @@ def test_extra_microbatches_reuse_policy_without_sharing_storage(monkeypatch):
             manager.pop_backward_chunk("expert_fc1")
             assert manager.cur_backward_chunk() is manager._cached_chunks_forward[i]
     assert len(manager._cached_chunks_forward) == len(manager._cached_chunks_backward) == 3
+
+
+def test_direct_reload_orders_d2h_before_read(monkeypatch):
+    """The on-demand path must wait even if bulk_reload_group never ran."""
+    calls = []
+    reader = object()
+    tag = (1, 0)
+    state = ("cpu",)
+    output = torch.empty(1)
+    handler = ChunkOffloadHandler.__new__(ChunkOffloadHandler)
+    group = OffloadTensorGroup.__new__(OffloadTensorGroup)
+    group._tensors = {tag: state}
+    handler.offload_groups = [group]
+
+    def reload(saved):
+        assert saved is state
+        calls.append("read")
+        return output
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: reader)
+    monkeypatch.setattr(group, "wait_offload_event", lambda s: calls.append(("wait", s)))
+    monkeypatch.setattr(handler, "reload", reload)
+    assert handler.tensor_pop(tag) is output
+    assert calls == [("wait", reader), "read"]

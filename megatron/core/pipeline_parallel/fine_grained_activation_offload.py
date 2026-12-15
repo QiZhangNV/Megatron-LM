@@ -1234,9 +1234,13 @@ class ChunkOffloadHandler:
             return tensor_tag
         debug_rank(f"--------tensor_pop {tensor_tag}")
         group_id, idx = tensor_tag
-        tensor = self.offload_groups[group_id - 1].pop_tensor(tensor_tag)
-        # If tensor is offloaded (stored as tuple), reload it
+        group = self.offload_groups[group_id - 1]
+        tensor = group.pop_tensor(tensor_tag)
         if isinstance(tensor, tuple):
+            # The warmup/on-demand path can bypass bulk_reload_group. Do not
+            # read the pinned buffer until its D2H producer has finished.
+            if not is_graph_capturing():
+                group.wait_offload_event(torch.cuda.current_stream())
             tensor = self.reload(tensor)
         debug_rank(f"--------tensor_pop {tensor.shape}")
         return tensor
