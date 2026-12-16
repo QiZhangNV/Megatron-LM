@@ -1398,12 +1398,24 @@ class ChunkOffloadHandler:
         return any(isinstance(state, tuple) for state in group._tensors.values())
 
     def pre_reload_last_layer(self):
-        """Pre-reload the last layer of this chunk to hide reload latency."""
+        """Prefetch the next backward chunk's last group across a pipeline boundary."""
         debug_rank("pre_reload_last_layer")
         debug_rank(f"len(self._groups_to_reload) {len(self._groups_to_reload)}")
-        if len(self._groups_to_reload) > 0:
-            # Reload the last group (last layer) early
-            self.bulk_reload_group()
+        if not self._groups_to_reload:
+            return
+        group = self._groups_to_reload[-1]
+        self.bulk_reload_group()
+        # In 1F1B another forward can reuse the host buffers before this
+        # microbatch's backward waits for its prefetch. Order only the writer
+        # stream after an actual reload. Fixed storage tracks its own readers.
+        if (
+            self._reloading_group
+            and self._reloading_group[-1] is group
+            and group.use_cpu_pool
+            and not self.cpu_tensor_pool.uses_fixed_buffer
+            and not is_graph_capturing()
+        ):
+            group.wait_reload_event(self.d2h_stream)
 
     def should_bulk_offload(self, group):
         """Determine if the current group should be offloaded."""

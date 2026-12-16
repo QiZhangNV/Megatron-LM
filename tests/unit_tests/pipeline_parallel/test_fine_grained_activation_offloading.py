@@ -3109,6 +3109,36 @@ def test_direct_reload_orders_d2h_before_read(monkeypatch):
     assert calls == [("wait", reader), "read"]
 
 
+@pytest.mark.parametrize("case", ["cross_chunk", "same_chunk", "resident", "unpooled", "fixed"])
+def test_cross_chunk_prefetch_orders_host_buffer_reuse(monkeypatch, case):
+    """Only a cross-chunk read from the shape cache needs a D2H dependency."""
+    manager = PipelineOffloadManager()
+    monkeypatch.setattr(PipelineOffloadManager, "OFFLOAD_MGR", manager)
+    manager.init_model_chunk_offload_handler(0, None, None)
+    current = manager.cur_forward_chunk()
+    current.on_group_start_forward("core_attn")
+    manager.init_model_chunk_offload_handler(0, None, None)
+    following = manager.cur_forward_chunk()
+    manager.pop_backward_chunk()
+    assert manager.cur_backward_chunk() is current
+    chunk = current if case == "same_chunk" else following
+    group = chunk.on_group_start_forward("core_attn", use_cpu_pool=case != "unpooled")
+    group.push_tensor((1, 0), object() if case == "resident" else ("host",))
+    chunk._groups_to_reload.append(group)
+    chunk.cpu_tensor_pool = SimpleNamespace(uses_fixed_buffer=case == "fixed")
+    chunk.h2d_stream, chunk.d2h_stream = Mock(), Mock()
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(chunk, "reload", Mock(return_value=torch.empty(1)))
+    monkeypatch.setattr(group, "_reload_event", Mock())
+
+    current.bulk_reload()
+    if case == "cross_chunk":
+        group._reload_event.record.assert_called_once_with(chunk.h2d_stream)
+        chunk.d2h_stream.wait_event.assert_called_once_with(group._reload_event)
+    else:
+        chunk.d2h_stream.wait_event.assert_not_called()
+
+
 @pytest.mark.parametrize("case", ["matched", "other_stream", "no_bwd_done", "resident"])
 def test_fused_moe_prefetch_handoff(monkeypatch, case):
     """Only a known consumer of a prefetched tensor can skip record_stream."""
