@@ -479,9 +479,12 @@ class OffloadTensorGroup:
     A group of tensors to be offloaded together.
     """
 
-    def __init__(self, name):
+    def __init__(self, name, use_cpu_pool: Optional[bool] = None):
         self._name = name
         self._tensors = {}
+        self.bwd_done_seen = False
+        self.prefetched = set()
+        self.reader = self.joined_reader = None
         self._offload_event = torch.cuda.Event()
         self._reload_event = torch.cuda.Event()
         # GraphTask that captured the latest reload event, or None when it was recorded
@@ -496,13 +499,11 @@ class OffloadTensorGroup:
         # Warmup-only bookkeeping for redundant copies within this group.
         self.duplicate_storage_tensor_count = 0
         self.duplicate_storage_bytes = 0
-        # Using memory pool is for the compatibility with cuda graph.
-        # Variable MoE shapes bypass the shape/dtype cache. ChunkOffloadHandler
-        # overrides this when the pool has fixed byte storage for cross-shape reuse.
-        if name in ("expert_fc1", "moe_act", "fused_group_mlp"):
-            self.use_cpu_pool = False
-        else:
-            self.use_cpu_pool = True
+        # The fused MoE backend knows whether receive capacity fixes the tensor shapes.
+        # Variable shapes bypass the shape cache but can still use the fixed byte buffer.
+        if use_cpu_pool is None:
+            use_cpu_pool = name not in ("expert_fc1", "moe_act", "fused_group_mlp")
+        self.use_cpu_pool = use_cpu_pool
 
     def push_tensor(self, tag, tensor):
         """Push a tensor to the group."""
@@ -889,10 +890,37 @@ class PipelineOffloadManager:
                 ``TransformerConfig``.
             buffer_size_gib: Fixed shared pinned capacity per rank; zero disables it.
         """
+        vp_size = 1 if vp_size is None else vp_size
         if not self._is_warmup:
+            # Packed batches can grow after warmup. Non-interleaved schedules
+            # consume both lists in the same order, one chunk per microbatch.
+            if (
+                self.do_offload
+                and self._vpp == vp_size == 1
+                and self._cached_chunks_index_forward == len(self._cached_chunks_forward)
+                and self._cached_chunks_forward
+            ):
+                template = self._cached_chunks_forward[-1]
+                chunk = ChunkOffloadHandler(
+                    min_offloaded_tensor_size,
+                    self._cpu_tensor_pool,
+                    max_inflight_offloads=max_inflight_offloads,
+                    activation_offload_fraction=activation_offload_fraction,
+                )
+                chunk.is_warmup = False
+                chunk.vpp_rank = template.vpp_rank
+                # Copy policy only. Each microbatch owns its events and saved tensors.
+                for group in template.offload_groups:
+                    new_group = OffloadTensorGroup(group._name, use_cpu_pool=group.use_cpu_pool)
+                    new_group.offload = group.offload
+                    new_group.is_offload_margin = group.is_offload_margin
+                    new_group.bwd_done_seen = group.bwd_done_seen
+                    chunk.offload_groups.append(new_group)
+                chunk._max_group_size = len(chunk.offload_groups)
+                self._cached_chunks_forward.append(chunk)
+                self._cached_chunks_backward.append(chunk)
             return
 
-        vp_size = 1 if vp_size is None else vp_size
         if self._stages is None:
             self._vpp = vp_size
             self._stages = [[] for _ in range(vp_size)]
@@ -1207,10 +1235,20 @@ class ChunkOffloadHandler:
             return tensor_tag
         debug_rank(f"--------tensor_pop {tensor_tag}")
         group_id, idx = tensor_tag
-        tensor = self.offload_groups[group_id - 1].pop_tensor(tensor_tag)
-        # If tensor is offloaded (stored as tuple), reload it
+        group = self.offload_groups[group_id - 1]
+        tensor = group.pop_tensor(tensor_tag)
         if isinstance(tensor, tuple):
+            # The warmup/on-demand path can bypass bulk_reload_group. Do not
+            # read the pinned buffer until its D2H producer has finished.
+            if not is_graph_capturing():
+                group.wait_offload_event(torch.cuda.current_stream())
             tensor = self.reload(tensor)
+        if isinstance(tensor, torch.Tensor) and tensor.is_cuda and group._name == "fused_moe_op":
+            reader = torch.cuda.current_stream()
+            # TE may release saved storage before the group ends. Only prefetched
+            # tensors on its expected reader are covered by the bwd_done wait.
+            if tensor_tag not in group.prefetched or reader != group.reader:
+                tensor.record_stream(reader)
         debug_rank(f"--------tensor_pop {tensor.shape}")
         return tensor
 
@@ -1346,6 +1384,8 @@ class ChunkOffloadHandler:
                     recovered_tensor = self.reload(state, stream=self.h2d_stream)
                     debug_rank(f"----recovered_tensor {recovered_tensor.shape}")
                     group_to_reload.push_tensor(tensor_tag, recovered_tensor)
+                    if group_to_reload.reader is not None and not is_graph_capturing():
+                        group_to_reload.prefetched.add(tensor_tag)
             group_to_reload.record_reload_event(self.h2d_stream)
         group_to_reload._reload_graph_task_id = _capturing_graph_task_id()
         self._groups_to_reload.pop()
@@ -1358,12 +1398,24 @@ class ChunkOffloadHandler:
         return any(isinstance(state, tuple) for state in group._tensors.values())
 
     def pre_reload_last_layer(self):
-        """Pre-reload the last layer of this chunk to hide reload latency."""
+        """Prefetch the next backward chunk's last group across a pipeline boundary."""
         debug_rank("pre_reload_last_layer")
         debug_rank(f"len(self._groups_to_reload) {len(self._groups_to_reload)}")
-        if len(self._groups_to_reload) > 0:
-            # Reload the last group (last layer) early
-            self.bulk_reload_group()
+        if not self._groups_to_reload:
+            return
+        group = self._groups_to_reload[-1]
+        self.bulk_reload_group()
+        # In 1F1B another forward can reuse the host buffers before this
+        # microbatch's backward waits for its prefetch. Order only the writer
+        # stream after an actual reload. Fixed storage tracks its own readers.
+        if (
+            self._reloading_group
+            and self._reloading_group[-1] is group
+            and group.use_cpu_pool
+            and not self.cpu_tensor_pool.uses_fixed_buffer
+            and not is_graph_capturing()
+        ):
+            group.wait_reload_event(self.d2h_stream)
 
     def should_bulk_offload(self, group):
         """Determine if the current group should be offloaded."""
@@ -1494,7 +1546,7 @@ class ChunkOffloadHandler:
                     self._reloading_group.remove(reloading_group)
                     break
 
-    def on_group_start_forward(self, name):
+    def on_group_start_forward(self, name, use_cpu_pool: Optional[bool] = None):
         """
         Called at the start of a layer group's forward pass.
         Increments group index and prepares for offloading.
@@ -1504,7 +1556,7 @@ class ChunkOffloadHandler:
         debug_rank(f"--on_group_start_forward {name}")
         self._offloaded_group_index = self._offloaded_group_index + 1
         if self.is_warmup:
-            self.offload_groups.append(OffloadTensorGroup(name))
+            self.offload_groups.append(OffloadTensorGroup(name, use_cpu_pool=use_cpu_pool))
             self._max_group_size = max(self._max_group_size, self._offloaded_group_index)
             debug_rank(f"max group size {self._max_group_size}")
         else:
@@ -1514,6 +1566,8 @@ class ChunkOffloadHandler:
                 self._offloaded_group_index = self._offloaded_group_index + 1
         self._tensor_count_current_group = 0
         group = self.offload_groups[self._offloaded_group_index - 1]
+        group.reader = group.joined_reader = None
+        group.prefetched.clear()
         self._groups_to_offload.append(group)
         debug_rank(f"groups to offload {self._groups_to_offload}")
         return group
@@ -1526,7 +1580,10 @@ class ChunkOffloadHandler:
         if not self.do_offload:
             return
         debug_rank(f"--on_group_start_backward {self}")
-        self.h2d_stream.wait_stream(torch.cuda.current_stream())
+        # Skip only the wait already submitted by this group's reader at bwd_done.
+        current = torch.cuda.current_stream()
+        if current_group is None or current_group.joined_reader != current:
+            self.h2d_stream.wait_stream(current)
         # The forward-start marker runs after this group's internal backward.
         # At backward entry, a GPU-resident final group may still have its slot
         # queued. Remove it before scheduling the next group. If an earlier
@@ -1647,12 +1704,14 @@ class FineGrainedOffloadingGroupStartFunction(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, tensor, cpu_offload_handler, name):
+    def forward(ctx, tensor, cpu_offload_handler, name, use_cpu_pool=None):
         # pylint: disable=missing-function-docstring
         ctx.cpu_offload_handler = cpu_offload_handler
         debug_rank("FineGrainedOffloadingGroupStartFunction forward")
 
-        ctx.offload_group = cpu_offload_handler.on_group_start_forward(name)
+        ctx.offload_group = cpu_offload_handler.on_group_start_forward(
+            name, use_cpu_pool=use_cpu_pool
+        )
         # return the identical tensor
         return tensor
 
@@ -1665,12 +1724,14 @@ class FineGrainedOffloadingGroupStartFunction(torch.autograd.Function):
         return grad_output, None, None, None
 
 
-def fine_grained_offloading_group_start(tensor, name=None):
+def fine_grained_offloading_group_start(tensor, name=None, use_cpu_pool: Optional[bool] = None):
     """Mark the start of a layer group and prepare for offload/reload."""
     cur_forward_chunk = PipelineOffloadManager.get_instance().pop_forward_chunk(name=name)
     if cur_forward_chunk is None:
         return tensor
-    return FineGrainedOffloadingGroupStartFunction.apply(tensor, cur_forward_chunk, name)
+    return FineGrainedOffloadingGroupStartFunction.apply(
+        tensor, cur_forward_chunk, name, use_cpu_pool
+    )
 
 
 class FineGrainedOffloadingBackwardRecordFunction(torch.autograd.Function):
@@ -1716,15 +1777,20 @@ class FineGrainedOffloadingBackwardRecordFunction(torch.autograd.Function):
 class FineGrainedActivationOffloadingInterface:
     """Interface for fine-grained activation offloading."""
 
-    def __init__(self, offload: bool, tensor: torch.Tensor, name: str):
+    def __init__(
+        self, offload: bool, tensor: torch.Tensor, name: str, use_cpu_pool: Optional[bool] = None
+    ):
         self.offload = offload
         self.tensor = tensor
         self.name = name
+        self.use_cpu_pool = use_cpu_pool
 
     def __enter__(self):
         """Enter context manager to enable activation offloading hooks."""
         if self.offload:
-            self.tensor = fine_grained_offloading_group_start(self.tensor, self.name)
+            self.tensor = fine_grained_offloading_group_start(
+                self.tensor, self.name, use_cpu_pool=self.use_cpu_pool
+            )
             PipelineOffloadManager.get_instance().__enter__()
         return self.tensor
 
@@ -1770,6 +1836,32 @@ class FineGrainedActivationOffloadingInterface:
     def get_context(flag):
         """Get the fine-grained offload context"""
         return PipelineOffloadManager.get_instance() if flag else nullcontext()
+
+    @staticmethod
+    def bind_moe_reader():
+        """Called at fused dispatch. TE must emit bwd_done before releasing its saved storage."""
+        manager = PipelineOffloadManager.OFFLOAD_MGR
+        if manager is None or is_graph_capturing():
+            return None
+        chunk = manager.cur_forward_chunk()
+        if chunk is None or not chunk.do_offload or not chunk._groups_to_offload:
+            return None
+        group = chunk._groups_to_offload[-1]
+        if group._name != "fused_moe_op" or not group.use_cpu_pool:
+            return None
+        # Keep record_stream until this group has actually seen the backward callback.
+        # Older TE implementations may provide only the forward event.
+        if group.bwd_done_seen:
+            group.reader = torch.cuda.current_stream()
+        h2d = chunk.h2d_stream
+
+        def before_release():
+            group.bwd_done_seen = True
+            if group.prefetched and torch.cuda.current_stream() == group.reader:
+                h2d.wait_stream(group.reader)
+                group.joined_reader = group.reader
+
+        return before_release
 
     def group_offload(self, tensor, forced_released_tensors=None, delay_offload=False):
         """Group offload the tensors."""

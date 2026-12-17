@@ -331,7 +331,11 @@ class TEFusedMoEOp(MegakernelBackend):
                 ),
             )
         elif self.offload_fused_moe_op:
-            activation_context = off_interface(True, tokens, "fused_moe_op")
+            # Fixed-capacity fused MoE activations have stable shapes across microbatches.
+            # Reuse pinned CPU buffers only in that case.
+            activation_context = off_interface(
+                True, tokens, "fused_moe_op", use_cpu_pool=config.recv_capacity_per_rank is not None
+            )
         else:
             activation_context = nullcontext()
         with context, activation_context as offloaded_tokens:
@@ -341,7 +345,9 @@ class TEFusedMoEOp(MegakernelBackend):
         if self.config.moe_paged_stash:
             output = paged_stash_group_commit(output, name="megamoe")
         elif self.offload_fused_moe_op:
-            output = activation_context.group_offload(output)
+            output = activation_context.group_offload(
+                output, delay_offload=self.config.delay_offload_until_cuda_graph
+            )
         if shared_experts is not None:
             output = output + shared_experts(hidden_states)
         return output

@@ -8,6 +8,7 @@ import os
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -3049,3 +3050,141 @@ def test_mhc_recompute_with_non_conflicting_offload_modules():
 
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_extra_microbatches_reuse_policy_without_sharing_storage(monkeypatch):
+    """Changing packed counts must extend both non-interleaved schedules together."""
+    manager = PipelineOffloadManager()
+    monkeypatch.setattr(PipelineOffloadManager, 'OFFLOAD_MGR', manager)
+    manager.init_model_chunk_offload_handler(0, None, None)
+    first = manager.cur_forward_chunk()
+    for name in ("core_attn", "expert_fc1"):
+        first.on_group_start_forward(name)
+    first.offload_groups[-1].offload = False
+    first.offload_groups[-1].is_offload_margin = True
+    first.is_warmup = manager._is_warmup = False
+    for nmb in (1, 3, 2, 3):
+        manager.reset()
+        for i in range(nmb):
+            manager.init_model_chunk_offload_handler(0, None, None)
+            for name in ("core_attn", "expert_fc1"):
+                chunk = manager.pop_forward_chunk(name)
+                assert chunk is manager._cached_chunks_forward[i]
+                chunk.on_group_start_forward(name)
+            assert [g.use_cpu_pool for g in chunk.offload_groups] == [True, False]
+            assert [g.offload for g in chunk.offload_groups] == [True, False]
+            assert [g.is_offload_margin for g in chunk.offload_groups] == [False, True]
+            if i:
+                for group, template in zip(chunk.offload_groups, first.offload_groups):
+                    assert group._tensors is not template._tensors
+                    assert group._offload_event is not template._offload_event
+                    assert group._reload_event is not template._reload_event
+        for i in range(nmb):
+            manager.pop_backward_chunk("expert_fc1")
+            assert manager.cur_backward_chunk() is manager._cached_chunks_forward[i]
+    assert len(manager._cached_chunks_forward) == len(manager._cached_chunks_backward) == 3
+
+
+def test_direct_reload_orders_d2h_before_read(monkeypatch):
+    """The on-demand path must wait even if bulk_reload_group never ran."""
+    calls = []
+    reader = object()
+    tag = (1, 0)
+    state = ("cpu",)
+    output = torch.empty(1)
+    handler = ChunkOffloadHandler.__new__(ChunkOffloadHandler)
+    group = OffloadTensorGroup.__new__(OffloadTensorGroup)
+    group._tensors = {tag: state}
+    handler.offload_groups = [group]
+
+    def reload(saved):
+        assert saved is state
+        calls.append("read")
+        return output
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: reader)
+    monkeypatch.setattr(group, "wait_offload_event", lambda s: calls.append(("wait", s)))
+    monkeypatch.setattr(handler, "reload", reload)
+    assert handler.tensor_pop(tag) is output
+    assert calls == [("wait", reader), "read"]
+
+
+@pytest.mark.parametrize("case", ["cross_chunk", "same_chunk", "resident", "unpooled", "fixed"])
+def test_cross_chunk_prefetch_orders_host_buffer_reuse(monkeypatch, case):
+    """Only a cross-chunk read from the shape cache needs a D2H dependency."""
+    manager = PipelineOffloadManager()
+    monkeypatch.setattr(PipelineOffloadManager, "OFFLOAD_MGR", manager)
+    manager.init_model_chunk_offload_handler(0, None, None)
+    current = manager.cur_forward_chunk()
+    current.on_group_start_forward("core_attn")
+    manager.init_model_chunk_offload_handler(0, None, None)
+    following = manager.cur_forward_chunk()
+    manager.pop_backward_chunk()
+    assert manager.cur_backward_chunk() is current
+    chunk = current if case == "same_chunk" else following
+    group = chunk.on_group_start_forward("core_attn", use_cpu_pool=case != "unpooled")
+    group.push_tensor((1, 0), object() if case == "resident" else ("host",))
+    chunk._groups_to_reload.append(group)
+    chunk.cpu_tensor_pool = SimpleNamespace(uses_fixed_buffer=case == "fixed")
+    chunk.h2d_stream, chunk.d2h_stream = Mock(), Mock()
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(chunk, "reload", Mock(return_value=torch.empty(1)))
+    monkeypatch.setattr(group, "_reload_event", Mock())
+
+    current.bulk_reload()
+    if case == "cross_chunk":
+        group._reload_event.record.assert_called_once_with(chunk.h2d_stream)
+        chunk.d2h_stream.wait_event.assert_called_once_with(group._reload_event)
+    else:
+        chunk.d2h_stream.wait_event.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["matched", "other_stream", "no_bwd_done", "resident"])
+def test_fused_moe_prefetch_handoff(monkeypatch, case):
+    """Only a known consumer of a prefetched tensor can skip record_stream."""
+    manager = PipelineOffloadManager()
+    monkeypatch.setattr(PipelineOffloadManager, "OFFLOAD_MGR", manager)
+    manager.init_model_chunk_offload_handler(0, None, None)
+    chunk = manager.cur_forward_chunk()
+    group = chunk.on_group_start_forward("fused_moe_op", use_cpu_pool=True)
+    before_release = off_interface.bind_moe_reader()
+    assert group.reader is None  # Don't assume a forward hook implies a backward hook.
+    if case != "no_bwd_done":
+        before_release()
+
+    chunk.reset()
+    chunk.is_warmup = False
+    reader, other = object(), object()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: reader)
+    assert chunk.on_group_start_forward("fused_moe_op", use_cpu_pool=True) is group
+    calls = []
+    chunk.h2d_stream = Mock()
+    chunk.h2d_stream.wait_stream.side_effect = lambda s: calls.append(("wait", s))
+    before_release = off_interface.bind_moe_reader()
+    tag = (1, 0)
+    tensor = Mock(spec=torch.Tensor, is_cuda=True, shape=(1,))
+    if case == "resident":
+        group.push_tensor(tag, tensor)
+    else:
+        group.push_tensor(tag, ("host",))
+        monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+        monkeypatch.setattr(group, "record_reload_event", Mock())
+        monkeypatch.setattr(chunk, "reload", lambda state, stream=None: tensor)
+        chunk._groups_to_reload.append(group)
+        chunk.bulk_reload_group()
+
+    monkeypatch.setattr(chunk, "bulk_reload", lambda: calls.append("next"))
+    if case == "other_stream":
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda: other)
+    assert chunk.tensor_pop(tag) is tensor
+    if case != "no_bwd_done":
+        before_release()
+    calls.append("release")
+    chunk.on_group_start_backward(group)
+    if case == "matched":
+        tensor.record_stream.assert_not_called()
+        assert calls == [("wait", reader), "release", "next"]
+    else:
+        consumer = other if case == "other_stream" else reader
+        tensor.record_stream.assert_called_once_with(consumer)
+        assert calls == ["release", ("wait", consumer), "next"]
