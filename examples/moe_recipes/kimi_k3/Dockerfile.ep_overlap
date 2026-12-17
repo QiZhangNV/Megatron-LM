@@ -1,0 +1,103 @@
+# syntax=docker/dockerfile:1.7
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Kimi-K3 training dependencies with Transformer Engine EP overlap (NCCL EP)
+# for GB200/GB300 (ARM64) and B200 HGX (x86_64).
+FROM nvcr.io/nvidia/pytorch:26.11-py3
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive
+
+ARG TE_REPO=https://github.com/QiZhangNV/TransformerEngine.git
+ARG TE_COMMIT=1e70b9c641f3ab9597b00fa19532c55417fad538
+ARG CUDNN_FRONTEND_REPO=https://github.com/QiZhangNV/cudnn-frontend.git
+ARG CUDNN_FRONTEND_COMMIT=9a5b94f37cc5ef64e2816fe58a4be049f91f9eba
+ARG NCCL_EXTENSIONS_REPO=https://github.com/QiZhangNV/nccl-extensions.git
+ARG NCCL_EXTENSIONS_COMMIT=9199e0c724de37801e0d19660b1d43b6c219a41a
+ARG EMERGING_OPTIMIZERS_COMMIT=a44d1f83a4950b445f2a77ca71177c5f033d45d5
+ARG CAUSAL_CONV1D_COMMIT=4f6ae4e26ae5fe8af9372f8d312ab25cc4595223
+ARG NVTE_CUDA_ARCHS="100a;103a"
+ARG BUILD_JOBS=32
+ARG TE_THREADS=8
+
+# Preserve NGC 26.11 core packages (PyTorch, CUTLASS DSL, TVM FFI, Triton, FlashAttention-4, PyYAML).
+RUN pip list --format=freeze \
+    | grep -iE '^(torch|torchvision|torchaudio|torchao|numpy|triton|nvidia-cutlass-dsl|apache-tvm-ffi|nvidia-nccl-cu1[23]|flash-attn-4|PyYAML)==' \
+    > /tmp/keep_constraints.txt
+
+# Remove pre-installed TE and cuDNN frontend before building pinned revisions.
+RUN pip uninstall -y transformer_engine transformer-engine transformer_engine_torch \
+        transformer-engine-cu12 transformer-engine-cu13 nvidia-cudnn-frontend || true && \
+    for site in /usr/local/lib/python3.12/dist-packages /usr/lib/python3/dist-packages; do \
+        rm -rf "${site}"/transformer_engine "${site}"/transformer_engine-*.dist-info \
+               "${site}"/transformer_engine_torch* "${site}"/transformer_engine_cu1* \
+               "${site}"/cudnn "${site}"/nvidia_cudnn_frontend* 2>/dev/null || true; \
+    done
+
+# Recipe Python dependencies.
+RUN PIP_CONSTRAINT=/tmp/keep_constraints.txt pip install --no-cache-dir \
+        sentencepiece flask-restful tensorstore multi-storage-client \
+        'nanobind>=3.0.1,<4' \
+        transformers==5.16.1 flash-linear-attention==0.5.2 \
+        nvidia-resiliency-ext==0.6.0 nvidia-mathdx==25.1.1 pytest && \
+    if [ -f /usr/local/lib/python3.12/dist-packages/fla/ops/cp/chunk_delta_h.py ]; then \
+        sed -i "s/key=\['HV', 'K', 'V', 'BT'\]/key=['HV', 'K', 'V']/g" \
+            /usr/local/lib/python3.12/dist-packages/fla/ops/cp/chunk_delta_h.py; \
+    fi
+
+# Emerging-Optimizers (Muon with per-head QKV splitting) and causal-conv1d (KDA conv backward).
+RUN PIP_CONSTRAINT=/tmp/keep_constraints.txt pip install --no-cache-dir --no-build-isolation --no-deps \
+        "git+https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git@${EMERGING_OPTIMIZERS_COMMIT}" && \
+    CAUSAL_CONV1D_FORCE_BUILD=TRUE MAX_JOBS="${BUILD_JOBS}" TORCH_CUDA_ARCH_LIST="10.0" \
+    PIP_CONSTRAINT=/tmp/keep_constraints.txt pip install --no-cache-dir --no-build-isolation --no-deps \
+        "git+https://github.com/Dao-AILab/causal-conv1d.git@${CAUSAL_CONV1D_COMMIT}"
+
+# Build cuDNN frontend first and expose its C++ headers for Transformer Engine.
+RUN git clone "${CUDNN_FRONTEND_REPO}" /opt/cudnn-frontend && \
+    cd /opt/cudnn-frontend && git checkout "${CUDNN_FRONTEND_COMMIT}" && \
+    CMAKE_BUILD_PARALLEL_LEVEL="${BUILD_JOBS}" \
+    PIP_CONSTRAINT=/tmp/keep_constraints.txt pip install --no-build-isolation --no-deps --no-cache-dir . && \
+    python - <<'PY'
+from importlib.metadata import distribution
+from pathlib import Path
+src_inc = Path("/opt/cudnn-frontend/include").resolve()
+dst_inc = Path(distribution("nvidia-cudnn-frontend").locate_file("include"))
+dst_inc.mkdir(parents=True, exist_ok=True)
+for item in src_inc.iterdir():
+    target = dst_inc / item.name
+    if not target.exists() and not target.is_symlink():
+        target.symlink_to(item)
+assert (dst_inc / "cudnn_frontend.h").is_file()
+PY
+
+# Build Transformer Engine with CuTeDSL and NCCL EP overlap extensions.
+RUN git clone "${TE_REPO}" /opt/TransformerEngine && \
+    cd /opt/TransformerEngine && git checkout "${TE_COMMIT}" && \
+    git submodule update --init --recursive -- 3rdparty/googletest 3rdparty/cudnn-frontend || true && \
+    rm -rf 3rdparty/nccl-extensions && \
+    git clone "${NCCL_EXTENSIONS_REPO}" 3rdparty/nccl-extensions && \
+    git -C 3rdparty/nccl-extensions checkout "${NCCL_EXTENSIONS_COMMIT}" && \
+    NVTE_SKIP_SUBMODULE_CHECKS_DURING_BUILD=1 \
+    NVTE_FRAMEWORK=pytorch NVTE_WITH_CUTEDSL=1 NVTE_WITH_NCCL_EP=1 \
+    NVTE_CUDA_ARCHS="${NVTE_CUDA_ARCHS}" NVTE_BUILD_THREADS_PER_JOB="${TE_THREADS}" \
+    MAX_JOBS="${BUILD_JOBS}" \
+    PIP_CONSTRAINT=/tmp/keep_constraints.txt pip install --no-build-isolation --no-deps --no-cache-dir .
+
+# Build caller-filtered CPython 3.12 16 KB datastack chunk hysteresis cache (/opt/lib/libpychunk.so).
+COPY examples/moe_recipes/kimi_k3/tools/pychunk.c /tmp/pychunk.c
+RUN mkdir -p /opt/lib && \
+    gcc -shared -fPIC -O2 -Wall /tmp/pychunk.c -o /opt/lib/libpychunk.so -ldl -lpthread && \
+    rm -f /tmp/pychunk.c /tmp/keep_constraints.txt
+
+# Verify core imports against the CUDA driver stub.
+RUN mkdir -p /tmp/cuda-stubs && \
+    ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cuda-stubs/libcuda.so.1 && \
+    LD_LIBRARY_PATH=/tmp/cuda-stubs:${LD_LIBRARY_PATH:-} python -c '
+import torch, cudnn, transformer_engine as te, transformer_engine.pytorch as tep
+import causal_conv1d, fla, emerging_optimizers
+print("torch:", torch.__version__, "cuda:", torch.version.cuda, "nccl:", torch.cuda.nccl.version())
+print("TE:", te.__version__, "cudnn-frontend:", cudnn.__version__)
+' && \
+    rm -rf /tmp/cuda-stubs && \
+    pip cache purge || true
+
+WORKDIR /workspace/Megatron-LM
